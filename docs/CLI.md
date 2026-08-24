@@ -190,6 +190,12 @@ Notes:
 --open-browser               # Open browser automatically when launching
 ```
 
+To allow other computers on the local network to connect, launch with:
+```bash
+bash scripts/run.sh --listen
+```
+Then open `http://<this-computer's-LAN-IP>:7860` from the other computer.
+
 ### Interface Options
 ```bash
 --lock-config                # Prevent modifying video engine configuration from interface

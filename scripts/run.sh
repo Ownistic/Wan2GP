@@ -71,7 +71,7 @@ fi
 
 while true; do
     echo "[*] Launching WAN2GP..."
-    eval "$PY_CMD wgp.py $EXTRA_ARGS"
+    eval "$PY_CMD wgp.py $EXTRA_ARGS \"\$@\""
     EXIT_CODE=$?
 
     if [ $EXIT_CODE -eq 42 ]; then
