@@ -1,4 +1,5 @@
 """WanGP inference pipeline for MiniMax H3."""
+from shared.utils.media_control import inference_checkpoint
 
 import functools
 import hashlib
@@ -16,10 +17,15 @@ from mmgp import offload
 from shared.attention import attention_config_shared_state
 from shared.utils.loras_mutipliers import update_loras_slists
 from shared.utils.text_encoder_cache import TextEncoderCache
+from shared.utils.phase_progress import control_video_encoding, generation_progress
 from shared.utils.frame_scheduler import floor_frame_count, normalize_frame_count, normalize_overlap
-from .constants import H3_PHASE_2_NOISE_LEVEL_START_DEFAULT
+from .constants import (H3_AUDIO_REFINEMENT_DENOISE, H3_AUDIO_REFINEMENT_SETTING, H3_AUDIO_REFINEMENT_STEPS,
+                        H3_PHASE_2_NOISE_LEVEL_START_DEFAULT, h3_grouped_masking_enabled)
+from .dialogue import H3_DIALOGUE_GENERATION, generate_dialogue, is_dialogue_prompt
+from .excerpts import H3_AUDIO_EXCERPTS_SETTING, H3_VIDEO_EXCERPTS_SETTING, parse_excerpts, reference_video_frame_limit
 from .first_block_cache import MiniMaxH3FirstBlockCache
 from .interrupt import GenerationInterrupted
+from .pdd import pdd_sampling_plans, pdd_sampling_plans_for_sigmas
 from .spectrum import MiniMaxH3Spectrum
 from .transformer import VISUAL_COND_TIMESTEP, pack_audio, patchify_video, unpack_audio
 from .video_vae import LATENTS_MEAN, LATENTS_STD
@@ -38,6 +44,7 @@ H3_PHASE_2_TILING_FLAG = "~"
 H3_TURBO_LORA_KEY = "minimax_h3_lora_turbo"
 H3_REQUIRED_TURBO_TOKENS = ("minimax_h3", "fl2v", "turbo", "4step", "v0.1")
 H3_ALLOW_PHASE_2_TURBO_OVERRIDE = False
+VDN_TURBO_LORA = "minimax_h3_vdn_turbo_8step_lora_bf16.safetensors"
 
 
 def _is_required_h3_turbo(name):
@@ -57,6 +64,8 @@ def _return_none_on_interrupt(method):
 
 
 def video_latent_frames(frame_count):
+    if frame_count == 1:
+        return 1
     frame_count = normalize_frame_count(max(5, int(frame_count)), 5, 17, 5)
     return 2 + ((frame_count - 5) // 17) * 5
 
@@ -148,15 +157,86 @@ def _resize_video_mask(mask, latent_shape, clip_length, temporal_ratio, binarize
     pad_frames = (-mask.shape[2]) % clip_length
     if pad_frames:
         mask = F.pad(mask, (0, 0, 0, 0, 0, pad_frames), mode="replicate")
-    offsets = torch.cat((torch.zeros(1, dtype=torch.long, device=mask.device),
-                         torch.arange(1, clip_length, temporal_ratio, device=mask.device)))
-    starts = torch.arange(0, mask.shape[2], clip_length, device=mask.device)
-    frame_indices = (starts[:, None] + offsets[None]).flatten()[:latent_t]
-    mask = mask.index_select(2, frame_indices)
+    offsets = [0, *range(1, clip_length, temporal_ratio)]
+    intervals = list(zip(offsets, [*offsets[1:], clip_length]))
+    mask = torch.stack([
+        mask[:, :, clip_start + start:clip_start + stop].amax(dim=2)
+        for clip_start in range(0, mask.shape[2], clip_length)
+        for start, stop in intervals
+    ][:latent_t], dim=2)
     if not binarize and mask.shape[-2:] == (1, 1):
         return torch.ceil(mask.clamp_(0.0, 1.0) * 256.0).div_(256.0)
+    if binarize:
+        mask = mask.ge(0.5).float()
+        mask = F.adaptive_max_pool3d(mask, (latent_t, latent_h, latent_w))
+        return mask.gt(0.5).float()
     mask = F.interpolate(mask, size=(latent_t, latent_h, latent_w), mode="nearest")
-    return mask.ge(0.5).float() if binarize else mask.clamp_(0.0, 1.0)
+    return mask.clamp_(0.0, 1.0)
+
+
+def _snap_video_mask_to_patch_cells(mask, patch_size=(1, 2, 2)):
+    patch_t, patch_h, patch_w = patch_size
+    cells = F.max_pool3d(mask, kernel_size=patch_size, stride=patch_size)
+    return cells.repeat_interleave(patch_t, 2).repeat_interleave(patch_h, 3).repeat_interleave(patch_w, 4)
+
+
+def _set_grouped_video_rows(payload, editable_mask, latent_shape, device):
+    for key in ("target_video_order", "target_video_inverse_order", "target_video_fixed_rows", "target_video_mask_active"):
+        payload.pop(key, None)
+    if editable_mask is None:
+        return False
+    latent_t, latent_h, latent_w = latent_shape
+    editable_rows = torch.ones(latent_t * (latent_h // 2) * (latent_w // 2), dtype=torch.bool, device=device)
+    source_rows = editable_mask[0, 0, :, ::2, ::2].flatten().to(device=device, dtype=torch.bool)
+    editable_rows[:source_rows.numel()] = source_rows
+    fixed = (~editable_rows).nonzero().flatten()
+    order = torch.cat((fixed, editable_rows.nonzero().flatten()))
+    inverse = torch.empty_like(order)
+    inverse[order] = torch.arange(order.numel(), device=device)
+    payload["target_video_order"] = order
+    payload["target_video_inverse_order"] = inverse
+    payload["target_video_fixed_rows"] = fixed.numel()
+    payload["target_video_mask_active"] = False
+    return True
+
+
+def _outpainting_frame_location(video, outpainting_dims):
+    if outpainting_dims is None:
+        return None
+    if not isinstance(outpainting_dims, (list, tuple)) or len(outpainting_dims) != 4:
+        raise ValueError("MiniMax H3 outpainting_dims must contain top, bottom, left, and right margins")
+    dims = [max(0.0, float(value)) for value in outpainting_dims]
+    if not any(dims):
+        return None
+    from shared.utils.utils import get_outpainting_frame_location
+
+    height, width = video.shape[-2:]
+    return get_outpainting_frame_location(height, width, dims, 1, quantize_margins=32)
+
+
+def _build_outpainting_mask(video, outpainting_dims):
+    location = _outpainting_frame_location(video, outpainting_dims)
+    if location is None:
+        return None
+    inner_height, inner_width, top, left = location
+    height, width = video.shape[-2:]
+    mask = torch.ones((1, video.shape[1], height, width), dtype=torch.float32, device=video.device)
+    mask[:, :, top:top + inner_height, left:left + inner_width] = 0.0
+    return mask
+
+
+def _encode_video_source(vae, video, device, outpainting_dims=None):
+    location = _outpainting_frame_location(video, outpainting_dims)
+    if location is None:
+        return vae.encode(video.unsqueeze(0).to(device=device, dtype=vae._model_dtype))
+    inner_height, inner_width, top, left = location
+    source = video[..., top:top + inner_height, left:left + inner_width]
+    source_latents = vae.encode(source.unsqueeze(0).to(device=device, dtype=vae._model_dtype))
+    ratio = vae.spatial_compression_ratio
+    latents = source_latents.new_zeros((*source_latents.shape[:-2], math.ceil(video.shape[-2] / ratio), math.ceil(video.shape[-1] / ratio)))
+    latent_top, latent_left = top // ratio, left // ratio
+    latents[..., latent_top:latent_top + source_latents.shape[-2], latent_left:latent_left + source_latents.shape[-1]].copy_(source_latents)
+    return latents
 
 
 def _uniform_latent_frame_sigma_schedule(sigmas, strength, latent_frames):
@@ -174,6 +254,10 @@ def _reinject_video_source(video, source, noise, editable_mask, sigma, buffer, p
 def _blend_video_source(video, source, editable_mask):
     target = video[:, :, :source.shape[2]]
     target.lerp_(source.to(target), 1.0 - editable_mask.to(target))
+
+
+def _masking_step_mask(editable_mask, step, denoising_start_step, mask_end_step):
+    return editable_mask if editable_mask is not None and denoising_start_step <= step < mask_end_step else None
 
 
 def _er_sde_step(x, denoised, sigma, sigma_next, previous_sigma, previous_previous_sigma,
@@ -276,23 +360,31 @@ def _pil_to_video(image):
 class MiniMaxH3Pipeline:
     refinement_api = "masked_video_sigma_v1"
 
-    def __init__(self, transformer, text_encoder, video_vae, audio_vae, latent_upscaler=None, reference_mode=False, dtype=torch.bfloat16):
+    def __init__(self, transformer, text_encoder, video_vae, audio_vae, latent_upscaler=None, reference_mode=False, audio_only=False, dtype=torch.bfloat16, fixed_prompt=None):
         self.transformer = transformer
         self.text_encoder = text_encoder
+        self.fixed_prompt = fixed_prompt
         self.vae = video_vae
         self.video_encoder = torch.nn.ModuleDict({"encoder": video_vae.encoder, "quant_conv": video_vae.quant_conv})
         self.video_decoder = torch.nn.ModuleDict({"post_quant_conv": video_vae.post_quant_conv, "decoder": video_vae.decoder})
+        # These are profiled as separate MMGP models. Preserve the dtype selected
+        # while loading the VAE instead of applying the transformer's global dtype.
+        self.video_encoder._convertWeightsFloatTo = None
+        self.video_decoder._convertWeightsFloatTo = None
         if torch.cuda.is_available() and torch.cuda.get_device_properties(None).total_memory >= 10 * 1024**3:
             self.video_decoder._budget = 0
         self.audio_vae = audio_vae
         self.latent_upscaler = latent_upscaler
         self.reference_mode = bool(reference_mode)
+        self.audio_only = bool(audio_only)
+        self.dialogue_whisper = None
         self.dtype = dtype
         self.text_encoder_cache = TextEncoderCache()
         self._shared_offloadobj = None
         self._private_offloadobj = None
         self._attention_split_logged = False
         self._interrupt = False
+        self._early_stop = False
 
     def set_offload_handoff(self, shared_offloadobj, private_offloadobj):
         self._shared_offloadobj = shared_offloadobj
@@ -317,7 +409,7 @@ class MiniMaxH3Pipeline:
     @_interrupt.setter
     def _interrupt(self, value):
         self._abort = bool(value)
-        for name in ("transformer", "text_encoder", "vae", "audio_vae", "latent_upscaler"):
+        for name in ("transformer", "text_encoder", "vae", "audio_vae", "latent_upscaler", "dialogue_whisper"):
             if hasattr(self, name):
                 module = getattr(self, name)
                 if module is not None:
@@ -327,8 +419,16 @@ class MiniMaxH3Pipeline:
     def device(self):
         return torch.device("cuda" if torch.cuda.is_available() else next(self.transformer.parameters()).device)
 
-    def get_loras_transformer(self, _get_model_recursive_prop, model_def, guidance_phases, activated_loras, **_kwargs):
-        if int(guidance_phases) <= 1:
+    def get_loras_transformer(self, _get_model_recursive_prop, model_type, model_def, guidance_phases, activated_loras, **_kwargs):
+        if model_def.get("vdn", False):
+            selected_loras = {os.path.basename(str(lora).split("|", 1)[0]).lower() for lora in activated_loras}
+            if VDN_TURBO_LORA.lower() in selected_loras:
+                print(f"Default system '{VDN_TURBO_LORA}' LoRA and corresponding multiplier will be ignored as the user has provided it")
+                return [], []
+            preload_urls = _get_model_recursive_prop(model_type, "preload_URLs", return_list=True)
+            turbo_lora = next(url.split("|", 1)[0] for url in preload_urls if os.path.basename(url.split("|", 1)[0]).lower() == VDN_TURBO_LORA.lower())
+            return [turbo_lora], [1.0]
+        if int(guidance_phases) <= 1 or model_def.get("pdd", False):
             return [], []
         selected_lora = next((lora for lora in activated_loras if _is_required_h3_turbo(os.path.basename(str(lora).split("|", 1)[0]))), None)
         if selected_lora is not None and H3_ALLOW_PHASE_2_TURBO_OVERRIDE:
@@ -340,16 +440,26 @@ class MiniMaxH3Pipeline:
         return self.transformer, None
 
     def _check_abort(self):
+        inference_checkpoint()
         if self._interrupt:
             raise GenerationInterrupted
 
+    def _early_stop_requested(self):
+        return bool(self._early_stop)
+
+    def request_early_stop(self):
+        self._early_stop = True
+
     def _set_interrupt_state(self):
         self.transformer._interrupt = self._interrupt
-        self.text_encoder._interrupt = self._interrupt
+        if self.text_encoder is not None:
+            self.text_encoder._interrupt = self._interrupt
         self.vae._interrupt = self._interrupt
         self.audio_vae._interrupt = self._interrupt
         if self.latent_upscaler is not None:
             self.latent_upscaler._interrupt = self._interrupt
+        if self.dialogue_whisper is not None:
+            self.dialogue_whisper._interrupt = self._interrupt
 
     @staticmethod
     def _update_tensor_digest(digest, tensor):
@@ -372,6 +482,9 @@ class MiniMaxH3Pipeline:
         return "minimax_h3", str(self.dtype), prompt, digest.digest()
 
     def _encode_prompt(self, prompt, presentation):
+        if self.fixed_prompt is not None:
+            return self.fixed_prompt.prompt_embeds.to(device=self.device, dtype=self.dtype), self.fixed_prompt.text_token_tags
+
         def encode_fn(prompts):
             # Qwen3-VL's Sage kernel is not supported on Turing, while H3 can still
             # use the selected backend after this context restores it.
@@ -395,7 +508,7 @@ class MiniMaxH3Pipeline:
     def _waveform(self, waveform, sample_rate):
         if waveform is None:
             return None
-        audio = torch.as_tensor(waveform, dtype=torch.float32)
+        audio = torch.as_tensor(waveform, dtype=torch.float32, device="cpu")
         if audio.ndim == 1:
             audio = audio.unsqueeze(0)
         elif audio.ndim == 2:
@@ -417,6 +530,37 @@ class MiniMaxH3Pipeline:
         audio, sample_rate = sf.read(path, dtype="float32", always_2d=True)
         return self._waveform(audio, sample_rate)
 
+    def _load_video_excerpts(self, path, positions, fps, height, width):
+        from shared.utils.utils import get_resampled_video_transparent, get_video_info
+
+        source_fps, _, _, source_frames = get_video_info(path)
+        excerpts = []
+        for start, duration in parse_excerpts(positions, fps, source_frames / source_fps, "Reference Positions", video_frames=True):
+            self._check_abort()
+            frames = get_resampled_video_transparent(path, int(start * fps), round(duration * fps), fps)
+            excerpts.append(torch.stack([_resize_video(frame.permute(2, 0, 1).float().div_(127.5).sub_(1.0).unsqueeze(1), height, width)[:, 0] for frame in frames], dim=1))
+        return excerpts
+
+    def _prepare_audio_references(self, sources):
+        import soundfile as sf
+
+        sources = [source for source in sources if source is not None]
+        durations = [source.shape[-1] / AUDIO_SAMPLE_RATE if torch.is_tensor(source) else sf.info(source).duration for source in sources]
+        max_duration = 15 / len(sources) if sources and sum(durations) > 15 else None
+        waveforms = []
+        for source in sources:
+            if torch.is_tensor(source):
+                waveform = source
+            else:
+                info = sf.info(source)
+                frames = -1 if max_duration is None else round(max_duration * info.samplerate)
+                audio, sample_rate = sf.read(source, frames=frames, dtype="float32", always_2d=True)
+                waveform = self._waveform(audio, sample_rate)
+            if max_duration is not None:
+                waveform = waveform[..., :round(max_duration * AUDIO_SAMPLE_RATE)]
+            waveforms.append(waveform)
+        return waveforms
+
     def _encode_audio(self, waveform):
         self._check_abort()
         return self.audio_vae.encode(waveform.to(device=self.device, dtype=torch.float32)).cpu()
@@ -435,7 +579,8 @@ class MiniMaxH3Pipeline:
         keyframes.append(keyframe)
 
     def _add_video_history(self, video, visual_latents, keyframes):
-        latent = self._encode_video(video, keep_all_latents=True)
+        with control_video_encoding():  # show VAE tile progress for videos, never for images
+            latent = self._encode_video(video, keep_all_latents=True)
         visual_latents.append(latent)
         keyframes.append({"anchor": "history", "latent_frame_count": latent.shape[2]})
 
@@ -459,7 +604,8 @@ class MiniMaxH3Pipeline:
         if video is None:
             return
         latent = self._encode_video(video)
-        presentation.append({"type": "image", "frames": _qwen_frames(video.clone())})
+        if self.fixed_prompt is None:
+            presentation.append({"type": "image", "frames": _qwen_frames(video.clone())})
         visual_latents.append(latent)
         refs.append({"kind": "image", "latent_h": latent.shape[-2], "latent_w": latent.shape[-1]})
 
@@ -483,18 +629,20 @@ class MiniMaxH3Pipeline:
             return
         if video.shape[1] < 5 or (video.shape[1] - 5) % 17:
             raise ValueError(f"MiniMax H3 reference videos must contain 17n+5 preprocessed frames, got {video.shape[1]}")
-        latent = self._encode_video(video)
+        with control_video_encoding():
+            latent = self._encode_video(video)
         audio_latent = self._encode_audio(soundtrack) if soundtrack is not None else None
         if audio_latent is not None:
             presentation.append({"type": "audio"})
             audio_latents.append(audio_latent)
-        sample_indices, cursor = [], 0.0
-        while round(cursor) < video.shape[1]:
-            if not sample_indices or round(cursor) > sample_indices[-1]:
-                sample_indices.append(round(cursor))
-            cursor += fps / 2
-        presentation.append({"type": "video", "frames": _qwen_frames(video[:, sample_indices].clone()),
-                             "timestamps": [index / fps for index in sample_indices]})
+        if self.fixed_prompt is None:
+            sample_indices, cursor = [], 0.0
+            while round(cursor) < video.shape[1]:
+                if not sample_indices or round(cursor) > sample_indices[-1]:
+                    sample_indices.append(round(cursor))
+                cursor += fps / 2
+            presentation.append({"type": "video", "frames": _qwen_frames(video[:, sample_indices].clone()),
+                                 "timestamps": [index / fps for index in sample_indices]})
         visual_latents.append(latent)
         refs.append({"kind": "video_audio" if audio_latent is not None else "video", "latent_t": latent.shape[2],
                      "latent_h": latent.shape[-2], "latent_w": latent.shape[-1],
@@ -518,19 +666,33 @@ class MiniMaxH3Pipeline:
                 torch.cat([pack_audio(latent.float()) for latent in audio_latents]) if audio_latents else None)
 
     @_return_none_on_interrupt
+    @generation_progress
     @torch.inference_mode()
-    def generate(self, input_prompt, image_start=None, image_end=None, image_end_frame_position=None, input_frames=None, input_frames2=None, input_ref_images=None,
+    def generate(self, input_prompt, image_start=None, image_end=None, image_end_frame_position=None, input_frames=None, input_frames2=None, input_frames3=None, input_ref_images=None,
                  frames_to_inject=None, frames_relative_positions_list=None, image_refs_relative_size=100,
-                 input_masks=None, denoising_strength=1.0, masking_strength=1.0,
+                 input_masks=None, outpainting_dims=None, denoising_strength=1.0, masking_strength=1.0,
                  input_video=None, input_waveform=None, input_waveform_sample_rate=None,
-                 audio_guide=None, audio_guide2=None, prefix_frames_count=0,
+                 video_guide=None, audio_guide=None, audio_guide2=None, audio_guide3=None, prefix_frames_count=0,
                  frame_num=124, height=768, width=1344, shift=12.0, sampling_steps=30, seed=0,
                  callback=None, VAE_tile_size=None, audio_prompt_type="", video_prompt_type="", fps=24,
                  sample_solver="euler", attention_sparsity=1.0,
                  guide_phases=1, switch_threshold=H3_PHASE_2_NOISE_LEVEL_START_DEFAULT, loras_slists=None, loras_selected=None, set_progress_status=None,
-                 starting_sigma=None, preserve_input_mask_values=False, refinement_mode=False, **kwargs):
+                 starting_sigma=None, preserve_input_mask_values=False, refinement_mode=False,
+                 custom_settings=None, duration_seconds=None, verbose_level=0, dialogue_segment=False, image_mode=0, **kwargs):
+        if self.audio_only and H3_DIALOGUE_GENERATION and not dialogue_segment and is_dialogue_prompt(input_prompt):
+            self._early_stop = False
+            return generate_dialogue(
+                self, input_prompt, audio_guide=audio_guide, audio_guide2=audio_guide2, audio_guide3=audio_guide3, input_waveform=input_waveform,
+                input_waveform_sample_rate=input_waveform_sample_rate, audio_prompt_type=audio_prompt_type,
+                duration_seconds=duration_seconds, sampling_steps=sampling_steps, seed=seed, shift=shift, callback=callback,
+                VAE_tile_size=VAE_tile_size, fps=fps, sample_solver=sample_solver, attention_sparsity=attention_sparsity,
+                loras_slists=loras_slists, loras_selected=loras_selected, custom_settings=custom_settings,
+                set_progress_status=set_progress_status, verbose_level=verbose_level)
         self._use_shared_components()
-        fps = float(fps)
+        grouped_masked_denoising = h3_grouped_masking_enabled(custom_settings)
+        image_outputs = image_mode > 0 and not self.audio_only
+        # Image saving uses 1 FPS, but H3's joint latents retain their native 24 FPS timing.
+        fps = 24.0 if image_outputs else float(fps)
         if fps <= 0:
             raise ValueError("MiniMax H3 requires a positive output frame rate")
         self._set_interrupt_state()
@@ -538,12 +700,27 @@ class MiniMaxH3Pipeline:
         self._configure_tiling(VAE_tile_size)
         if sample_solver not in ("euler", "er_sde", "res_multistep", "ralston_2s"):
             raise ValueError(f"Unsupported MiniMax H3 sampler {sample_solver!r}")
+        pdd = self.transformer.pdd_num_steps is not None
+        if pdd:
+            pdd_steps = int(self.transformer.pdd_num_steps) // int(self.transformer.pdd_block_size)
+            if sample_solver != "euler":
+                raise ValueError("MiniMax H3 PDD requires the Euler sampler")
+            if int(sampling_steps) != pdd_steps:
+                raise ValueError(f"MiniMax H3 PDD requires exactly {pdd_steps} inference steps")
+            if starting_sigma is not None:
+                raise ValueError("MiniMax H3 PDD does not support partial-schedule refinement")
         if sample_solver == "ralston_2s" and self.transformer.cache is not None and self.transformer.cache.cache_type == "spectrum":
             raise ValueError("MiniMax H3 Ralston 2S does not support Spectrum Feature Forecasting; use No Skipping or First Block Cache")
         if int(sampling_steps) < 1:
             raise ValueError("MiniMax H3 requires at least one inference step")
-        frame_num = normalize_frame_count(int(frame_num), 5, 17, 5)
-        audio_from_control_video = not self.reference_mode and "2" in (audio_prompt_type or "")
+        if self.audio_only:
+            frame_num = round(float(duration_seconds) * fps)
+            height = width = 32
+            guide_phases = 1
+        frame_num = 1 if image_outputs else normalize_frame_count(int(frame_num), 5, 17, 5)
+        if image_outputs:
+            prefix_frames_count = 0
+        audio_from_control_video = not image_outputs and not self.reference_mode and "2" in (audio_prompt_type or "")
         prefix_frames_count, overlap_error = normalize_overlap(int(prefix_frames_count or 0), 17, 1)
         if overlap_error:
             raise ValueError(overlap_error)
@@ -558,12 +735,18 @@ class MiniMaxH3Pipeline:
         history_frames = continuation[:, -continuation_count:-1] if continuation_count > 1 else None
         history_count = 0 if history_frames is None else history_frames.shape[1]
         target_frames = frame_num - history_count
-        aligned_target_frames = normalize_frame_count(target_frames, 5, 17, 5)
+        aligned_target_frames = 1 if image_outputs else normalize_frame_count(target_frames, 5, 17, 5)
         if target_frames <= 0:
             raise ValueError("Sliding-window overlap leaves no frames for H3 to generate")
         refinement_mode = bool(refinement_mode)
-        control_video = refinement_mode or (not self.reference_mode and "G" in (video_prompt_type or ""))
+        control_video = refinement_mode or "G" in (video_prompt_type or "")
+        outpainting_mask = (_build_outpainting_mask(input_frames, outpainting_dims)
+                            if control_video and not audio_from_control_video and input_frames is not None else None)
+        if outpainting_mask is not None:
+            input_masks = outpainting_mask if input_masks is None else torch.maximum(input_masks.float(), outpainting_mask.to(device=input_masks.device))
         video_to_video = control_video and not audio_from_control_video and (float(denoising_strength) < 1.0 or input_masks is not None)
+        if grouped_masked_denoising and video_to_video and input_masks is not None and not preserve_input_mask_values and offload.shared_state.get("_attention") == "sol":
+            raise ValueError("MiniMax H3 Grouped Rows mask denoising is not compatible with Sol Attention; select Shared Timestep or another attention mode")
 
         waveform = self._waveform(input_waveform, input_waveform_sample_rate)
         history_waveform = None
@@ -588,6 +771,15 @@ class MiniMaxH3Pipeline:
 
         def apply_phase_2_lora_policy():
             if loras_slists is None:
+                return
+            if pdd:
+                for index, lora in enumerate(loras_selected or ()):
+                    name = os.path.basename(str(lora).split("|", 1)[0])
+                    if "turbo" not in name.lower():
+                        continue
+                    print(f"MiniMax H3 PDD phase 2: disabled Turbo LoRA '{name}' so it does not stack with the PDD accelerator")
+                    loras_slists["phase2"][index] = 0.0
+                    loras_slists["shared"][index] = False
                 return
             required_turbo_found = False
             for index, lora in enumerate(loras_selected or ()):
@@ -659,29 +851,60 @@ class MiniMaxH3Pipeline:
                     self._add_audio_condition(continuation_audio[..., :history_latents], "history", audio_latents, audio_keyframes)
                 self._add_audio_condition(continuation_audio[..., history_latents:], "first", audio_latents, audio_keyframes)
         if frozen_target_video is not None:
-            target_video_condition = self._encode_video(_resize_video(frozen_target_video, height, width), keep_all_latents=True)
-        if self.reference_mode:
+            with control_video_encoding(audio_from_control_video):
+                target_video_condition = self._encode_video(_resize_video(frozen_target_video, height, width), keep_all_latents=True)
+        if self.reference_mode and self.fixed_prompt is None:
             for image in input_ref_images or []:
                 self._add_image_reference(image, width, height, image_refs_relative_size, presentation, visual_latents, refs)
 
         video_sources = []
-        if self.reference_mode and "V" in (video_prompt_type or ""):
+        if self.reference_mode and "V" in (video_prompt_type or "") and "G" not in (video_prompt_type or ""):
             video_sources.append(input_frames)
             if "+" in (video_prompt_type or ""):
                 video_sources.append(input_frames2)
+            if "*" in (video_prompt_type or ""):
+                video_sources.append(input_frames3)
         video_sources = [_as_video(source) for source in video_sources]
-        total_reference_duration = sum(video.shape[1] for video in video_sources) / fps
-        if total_reference_duration > 15:
-            raise ValueError(f"MiniMax H3 reference videos must total at most 15 seconds (found {total_reference_duration:.2f}s)")
-        soundtrack_sources = (audio_guide, audio_guide2) if "K" in (audio_prompt_type or "") else (None, None)
+        if self.reference_mode and self.fixed_prompt is None and "1" in (video_prompt_type or ""):  # excerpts replace the whole reference video
+            video_sources = self._load_video_excerpts(video_guide, custom_settings[H3_VIDEO_EXCERPTS_SETTING], fps, height, width)
+        if self.fixed_prompt is not None:
+            if any(source is None for source in video_sources):
+                print("Viggle: no control video frames available for this window; continuing without control-video motion guidance.")
+                video_sources = [source for source in video_sources if source is not None]
+            video_sources = [source[:, history_count:] for source in video_sources]
+        if len(video_sources) > 1 and sum(video.shape[1] for video in video_sources) > reference_video_frame_limit(1, fps):  # share the budget evenly, like audio references
+            max_frames = reference_video_frame_limit(len(video_sources), fps)
+            video_sources = [video[:, :max_frames] for video in video_sources]
+        if sum(video.shape[1] for video in video_sources) > reference_video_frame_limit(1, fps):
+            raise ValueError(f"MiniMax H3 reference videos must total at most {reference_video_frame_limit(1, fps)} frames (found {sum(video.shape[1] for video in video_sources)})")
+        soundtrack = "S" in (audio_prompt_type or "")  # the audio is the soundtrack: condition on it rather than reference it
+        soundtrack_excerpts = "1" in (audio_prompt_type or "")  # K1: soundtrack excerpts become independent audio references
+        soundtrack_sources = (audio_guide, audio_guide2, audio_guide3) if self.fixed_prompt is None and "K" in (audio_prompt_type or "") and not soundtrack and not soundtrack_excerpts else (None, None, None)
         soundtracks = [self._load_audio_reference(soundtrack_sources[index]) if soundtrack_sources[index] is not None else None for index in range(len(video_sources))]
+        soundtracks = [None if track is None else track[..., :round(video.shape[1] / fps * AUDIO_SAMPLE_RATE)] for track, video in zip(soundtracks, video_sources)]  # each soundtrack matches its video
         for index, source in enumerate(video_sources):
             self._add_video_reference(_resize_video(source, height, width), soundtracks[index], fps, presentation, visual_latents, audio_latents, refs)
-        if self.reference_mode and not refinement_mode and "A" in (audio_prompt_type or ""):
-            self._add_audio_reference(self._load_audio_reference(audio_guide) if audio_guide is not None else waveform, presentation, audio_latents, refs)
-        if self.reference_mode and not refinement_mode and "B" in (audio_prompt_type or ""):
-            self._add_audio_reference(self._load_audio_reference(audio_guide2), presentation, audio_latents, refs)
-        if (refinement_mode or not self.reference_mode) and any(flag in (audio_prompt_type or "") for flag in "AK") and waveform is not None:
+        if self.fixed_prompt is not None:
+            self._add_image_reference(input_ref_images[0], width, height, 100, presentation, visual_latents, refs)
+        reference_sources = []
+        if self.reference_mode and self.fixed_prompt is None and not refinement_mode and "A" in (audio_prompt_type or "") and not soundtrack:
+            reference_sources.append(audio_guide if audio_guide is not None else waveform)
+        if self.reference_mode and self.fixed_prompt is None and not refinement_mode and "B" in (audio_prompt_type or ""):
+            reference_sources.append(audio_guide2)
+        if self.reference_mode and self.fixed_prompt is None and not refinement_mode and "D" in (audio_prompt_type or ""):
+            reference_sources.append(audio_guide3)
+        if self.reference_mode and self.fixed_prompt is None and not refinement_mode and "K" in (audio_prompt_type or "") and soundtrack_excerpts:
+            import soundfile as sf
+            from shared.utils.utils import get_video_info
+
+            source_fps, _, _, source_frames = get_video_info(video_guide)
+            sample_rate = sf.info(audio_guide).samplerate
+            for start, duration in parse_excerpts(custom_settings[H3_AUDIO_EXCERPTS_SETTING], fps, source_frames / source_fps, "Audio Reference Positions"):
+                audio, _ = sf.read(audio_guide, start=round(start * sample_rate), frames=round(duration * sample_rate), dtype="float32", always_2d=True)  # read only the excerpt
+                reference_sources.append(self._waveform(audio, sample_rate))
+        for reference_audio in self._prepare_audio_references(reference_sources):
+            self._add_audio_reference(reference_audio, presentation, audio_latents, refs)
+        if (refinement_mode or soundtrack or not self.reference_mode or self.fixed_prompt is not None) and any(flag in (audio_prompt_type or "") for flag in "AK") and waveform is not None:
             condition_start = round(history_count / fps * AUDIO_SAMPLE_RATE)
             condition_samples = round(target_frames / fps * AUDIO_SAMPLE_RATE)
             condition_waveform = waveform[..., condition_start:condition_start + condition_samples]
@@ -690,22 +913,25 @@ class MiniMaxH3Pipeline:
         if self.reference_mode:
             visual_ref_count = sum(ref["kind"] in ("image", "video", "video_audio") for ref in refs)
             audio_ref_count = sum(ref["kind"] in ("audio", "video_audio") for ref in refs)
-            if audio_ref_count > visual_ref_count:
+            if not self.audio_only and audio_ref_count > visual_ref_count:
                 raise ValueError(f"MiniMax H3 requires at least as many image and video references as audio references (found {visual_ref_count} visual and {audio_ref_count} audio)")
-            if len(refs) > 12 or sum(ref["kind"] == "image" for ref in refs) > 9 or sum(ref["kind"] in ("video", "video_audio") for ref in refs) > 2 or sum(ref["kind"] in ("audio", "video_audio") for ref in refs) > 2:
-                raise ValueError("WanGP supports at most 12 MiniMax H3 references: 9 images, 2 videos, and 2 audio clips")
+            if len(refs) > 12 or sum(ref["kind"] == "image" for ref in refs) > 9 or sum(ref["kind"] in ("video", "video_audio") for ref in refs) > 3 or sum(ref["kind"] in ("audio", "video_audio") for ref in refs) > 3:
+                raise ValueError("MiniMax H3 supports at most 12 references: 9 images, 3 videos, and 3 audio clips")
 
         source_latents = editable_mask = None
         if video_to_video:
             if set_progress_status is not None:
-                set_progress_status("Encoding H3 control video")
+                set_progress_status("Encoding H3 Control Video")
             self._check_abort()
             source_video = _resize_video(_as_video(input_frames)[:, history_count:history_count + aligned_target_frames], height, width)
-            source_latents = self.vae.encode(source_video.unsqueeze(0).to(device=self.device, dtype=self.vae._model_dtype)).cpu()
+            with control_video_encoding(control_video):
+                source_latents = _encode_video_source(self.vae, source_video, self.device, outpainting_dims).cpu()
             self._check_abort()
             if input_masks is not None:
                 source_mask = input_masks[:, history_count:history_count + source_video.shape[1]]
                 editable_mask = _resize_video_mask(source_mask, source_latents.shape[-3:], self.vae.config.clip_length, self.vae.temporal_compression_ratio, binarize=not preserve_input_mask_values)
+                if not preserve_input_mask_values:
+                    editable_mask = _snap_video_mask_to_patch_cells(editable_mask, self.transformer.patch_size)
             source_video = source_mask = None
 
         if set_progress_status is not None:
@@ -743,6 +969,7 @@ class MiniMaxH3Pipeline:
                    "target_video_condition_frames": target_video_condition_frames,
                    "attention_sparsity": float(attention_sparsity)}
 
+
         if starting_sigma is None:
             base_sigmas = torch.linspace(1.0, 0.0, int(sampling_steps) + 1, dtype=torch.float32)
         else:
@@ -769,7 +996,7 @@ class MiniMaxH3Pipeline:
         if source_latents is not None and starting_sigma is not None:
             source_video = video[:, :, :source_latents.shape[2]]
             torch.lerp(source_latents, source_noise, refinement_sigmas_video[0] if refinement_sigmas_video is not None else sigmas_video[0], out=source_buffer)
-            if refinement_sigmas_video is not None or editable_mask is None:
+            if refinement_sigmas_video is not None or editable_mask is None or float(masking_strength) <= 0.0:
                 source_video.copy_(source_buffer)
             elif preserve_input_mask_values:
                 preserved = torch.lerp(source_latents, source_noise, 1.0 - VISUAL_COND_TIMESTEP)
@@ -786,6 +1013,12 @@ class MiniMaxH3Pipeline:
             stage_solver = stage_solver or sample_solver
             audio_on_video_schedule = stage_solver in ("res_multistep", "ralston_2s")
             model_steps = stage_sigmas_video.numel() - 1
+            if pdd:
+                stage_pdd_video_plans = pdd_sampling_plans_for_sigmas(stage_sigmas_video, shift, self.transformer.pdd_num_steps)
+                stage_pdd_audio_plans = (pdd_sampling_plans(3.0, self.transformer.pdd_num_steps, self.transformer.pdd_block_size)[-1:].expand(model_steps, -1)
+                                         if freeze_audio else pdd_sampling_plans_for_sigmas(stage_sigmas_audio, 3.0, self.transformer.pdd_num_steps))
+            else:
+                stage_pdd_video_plans = stage_pdd_audio_plans = None
             tau_denominator = max(1, model_steps - 1)
             denoising_start_step = 0 if starting_sigma is not None else int(round(model_steps * (1.0 - float(denoising_strength)), 4))
             mask_end_step = min(model_steps, denoising_start_step + math.ceil(model_steps * float(masking_strength))) if editable_mask is not None else 0
@@ -802,6 +1035,8 @@ class MiniMaxH3Pipeline:
             spectrum = MiniMaxH3Spectrum(active_cache, stage_sigmas_video[:-1], stage_solver) if active_cache is not None and active_cache.cache_type == "spectrum" else None
             first_block_cache = MiniMaxH3FirstBlockCache(active_cache) if active_cache is not None and active_cache.cache_type == "first_block" else None
             offline_spectrum = spectrum is not None and spectrum.full_anchor_cache
+            grouped_masking = _set_grouped_video_rows(payload, editable_mask if grouped_masked_denoising and not preserve_input_mask_values and mask_end_step > denoising_start_step else None,
+                                                       video.shape[-3:], video.device)
 
             def denoise_pass(pass_description, pass_extra):
                 nonlocal video, audio
@@ -813,6 +1048,9 @@ class MiniMaxH3Pipeline:
                     self._check_abort()
                     payload["attention_sparsity"] = tau_start + (SOL_ATTN_TAU_END - tau_start) * step / tau_denominator
                     offload.set_step_no_for_lora(self.transformer, step)
+                    if pdd:
+                        self.transformer.final_layer.video_out.set_plan(stage_pdd_video_plans[step:step + 1])
+                        self.transformer.final_layer.audio_out.set_plan(stage_pdd_audio_plans[step:step + 1])
                     if spectrum is not None:
                         spectrum.begin_step(step)
                     if first_block_cache is not None:
@@ -824,13 +1062,18 @@ class MiniMaxH3Pipeline:
                     sigma_video_next = effective_sigmas_video[step + 1] if effective_sigmas_video is not None else stage_sigmas_video[step + 1]
                     previous_sigma_video = (effective_sigmas_video[step - 1] if effective_sigmas_video is not None else stage_sigmas_video[step - 1]) if step else None
                     previous_previous_sigma_video = (effective_sigmas_video[step - 2] if effective_sigmas_video is not None else stage_sigmas_video[step - 2]) if step > 1 else None
+                    step_editable_mask = _masking_step_mask(editable_mask, step, denoising_start_step, mask_end_step)
+                    payload["target_video_mask_active"] = grouped_masking and step_editable_mask is not None
+                    if payload["target_video_mask_active"] and effective_sigmas_video is None:
+                        _reinject_video_source(video[:, :, :source_latents.shape[2]], source_latents, source_noise, step_editable_mask,
+                                               sigma_video, source_buffer, 1.0 - VISUAL_COND_TIMESTEP)
                     video_velocity, audio_velocity = self.transformer(video, audio, sigma_video.flatten(), stage_sigmas_audio[step:step + 1], context, payload, spectrum=spectrum, first_block_cache=first_block_cache)
                     if spectrum is not None:
                         spectrum.finish_step()
                     if stage_solver == "er_sde":
                         video_denoised = video_velocity.float().mul_(sigma_video).add_(video)
-                        if effective_sigmas_video is None and source_latents is not None and editable_mask is not None:
-                            _blend_video_source(video_denoised, source_latents, editable_mask)
+                        if effective_sigmas_video is None and source_latents is not None and step_editable_mask is not None:
+                            _blend_video_source(video_denoised, source_latents, step_editable_mask)
                         audio_denoised = None
                         if audio_tail.shape[-1]:
                             audio_denoised = audio_velocity[..., target_audio_condition_latents:].float().mul_(stage_sigmas_audio[step]).add_(audio_tail)
@@ -859,8 +1102,8 @@ class MiniMaxH3Pipeline:
                         video_ratio = sigma_video_next / sigma_video
                         if not target_video_condition_frames:
                             video_denoised = video_velocity.mul_(sigma_video).add_(video)
-                            if effective_sigmas_video is None and source_latents is not None and editable_mask is not None:
-                                _blend_video_source(video_denoised, source_latents, editable_mask)
+                            if effective_sigmas_video is None and source_latents is not None and step_editable_mask is not None:
+                                _blend_video_source(video_denoised, source_latents, step_editable_mask)
                             if effective_sigmas_video is None:
                                 video.mul_(video_ratio).add_(video_denoised, alpha=1.0 - video_ratio)
                             else:
@@ -874,8 +1117,8 @@ class MiniMaxH3Pipeline:
                         coefficients = res_coefficients[step]
                         if not target_video_condition_frames:
                             video_denoised = video_velocity.mul_(sigma_video).add_(video)
-                            if effective_sigmas_video is None and source_latents is not None and editable_mask is not None:
-                                _blend_video_source(video_denoised, source_latents, editable_mask)
+                            if effective_sigmas_video is None and source_latents is not None and step_editable_mask is not None:
+                                _blend_video_source(video_denoised, source_latents, step_editable_mask)
                             _res_multistep_update(video, video_denoised, old_video_denoised, coefficients)
                             old_video_denoised = video_denoised
                         if audio_tail.shape[-1]:
@@ -894,16 +1137,16 @@ class MiniMaxH3Pipeline:
                         carrier_stage_sigma_video = ralston_sigmas_video[step]
                         carrier_step_size = carrier_sigma_video - stage_sigmas_video[step + 1]
                         carrier_stage_size = carrier_sigma_video - carrier_stage_sigma_video
-                        if effective_sigmas_video is None and source_latents is not None and editable_mask is not None:
+                        if effective_sigmas_video is None and source_latents is not None and step_editable_mask is not None:
                             video_velocity.mul_(sigma_video).add_(video)
-                            _blend_video_source(video_velocity, source_latents, editable_mask)
+                            _blend_video_source(video_velocity, source_latents, step_editable_mask)
                             video_velocity.sub_(video).div_(sigma_video)
                         stage_video = video if target_video_condition_frames else video_velocity.clone().mul_(stage_size).add_(video)
                         if effective_sigmas_video is None and source_latents is not None and not target_video_condition_frames and (step < denoising_start_step or step < mask_end_step):
                             stage_source_video = stage_video[:, :, :source_latents.shape[2]]
                             stage_source_mask = None if step < denoising_start_step else editable_mask
                             _reinject_video_source(stage_source_video, source_latents, source_noise, stage_source_mask, stage_sigma_video, source_buffer,
-                                                   1.0 - VISUAL_COND_TIMESTEP if preserve_input_mask_values else None)
+                                                   1.0 - VISUAL_COND_TIMESTEP if preserve_input_mask_values or payload["target_video_mask_active"] else None)
                         if audio_tail.shape[-1]:
                             audio_velocity_tail = audio_velocity[..., target_audio_condition_latents:]
                             audio_velocity_tail.mul_(1.0 + (audio_scale - 1.0) * sigma_audio).add_(audio_tail, alpha=audio_scale - 1.0)
@@ -919,8 +1162,8 @@ class MiniMaxH3Pipeline:
                         self._check_abort()
                         if not target_video_condition_frames:
                             stage_video_velocity.mul_(stage_sigma_video).add_(stage_video)
-                            if effective_sigmas_video is None and source_latents is not None and editable_mask is not None:
-                                _blend_video_source(stage_video_velocity, source_latents, editable_mask)
+                            if effective_sigmas_video is None and source_latents is not None and step_editable_mask is not None:
+                                _blend_video_source(stage_video_velocity, source_latents, step_editable_mask)
                             stage_video_velocity.sub_(video).div_(sigma_video)
                             video_velocity.mul_(0.25).add_(stage_video_velocity, alpha=0.75).mul_(step_size)
                             video.add_(video_velocity)
@@ -936,11 +1179,12 @@ class MiniMaxH3Pipeline:
                     if effective_sigmas_video is None and source_latents is not None and not final_masked_er_step and (step < denoising_start_step or step < mask_end_step):
                         source_video = video[:, :, :source_latents.shape[2]]
                         source_mask = None if step < denoising_start_step else editable_mask
+                        keep_grouped_rows_fixed = grouped_masking and denoising_start_step <= step and step + 1 < mask_end_step
                         _reinject_video_source(source_video, source_latents, source_noise, source_mask, stage_sigmas_video[step + 1], source_buffer,
-                                               1.0 - VISUAL_COND_TIMESTEP if preserve_input_mask_values else None)
-                    video_velocity = audio_velocity = None
+                                               1.0 - VISUAL_COND_TIMESTEP if preserve_input_mask_values or keep_grouped_rows_fixed else None)
+                    video_velocity = audio_velocity = video_denoised = audio_velocity_tail = None
                     if callback is not None:
-                        preview = video[0].detach().cpu() if not offline_spectrum or spectrum.replaying else None
+                        preview = video[0].detach() if not self.audio_only and (not offline_spectrum or spectrum.replaying) else None
                         callback(step, preview, False, denoising_extra=pass_extra, **({"pass_no": pass_no} if pass_no >= 0 else {}))
 
             try:
@@ -1045,12 +1289,15 @@ class MiniMaxH3Pipeline:
                 tile_count = H3_PHASE_2_TILE_COUNT
                 if video_to_video:
                     phase_2_source_video = _resize_video(_as_video(input_frames)[:, history_count:history_count + aligned_target_frames], target_height, target_width)
-                    phase_2_source_latents = self.vae.encode(phase_2_source_video.unsqueeze(0).to(device=self.device, dtype=self.vae._model_dtype))
+                    with control_video_encoding(control_video):
+                        phase_2_source_latents = _encode_video_source(self.vae, phase_2_source_video, self.device, outpainting_dims)
                     phase_2_source_latents = phase_2_source_latents[:, :, :latent_t].to(device="cpu", dtype=phase_2_latent_canvas.dtype, non_blocking=False)
                     if input_masks is not None:
                         phase_2_source_mask = input_masks[:, history_count:history_count + phase_2_source_video.shape[1]]
                         phase_2_editable_mask = _resize_video_mask(phase_2_source_mask, phase_2_source_latents.shape[-3:], self.vae.config.clip_length,
                                                                    self.vae.temporal_compression_ratio, binarize=not preserve_input_mask_values)
+                        if not preserve_input_mask_values:
+                            phase_2_editable_mask = _snap_video_mask_to_patch_cells(phase_2_editable_mask, self.transformer.patch_size)
                     else:
                         phase_2_editable_mask = None
                     phase_2_source_video = phase_2_source_mask = None
@@ -1059,8 +1306,8 @@ class MiniMaxH3Pipeline:
                 if phase_2_source_latents is not None:
                     phase_2_source_noise = phase_2_noise[:, :, :phase_2_source_latents.shape[2]]
                     phase_2_source_buffer = torch.empty_like(phase_2_source_latents)
-                    if phase_2_editable_mask is not None:
-                        torch.lerp(phase_2_source_latents, phase_2_source_noise, float(phase_2_sigmas_video[0]), out=phase_2_source_buffer)
+                    torch.lerp(phase_2_source_latents, phase_2_source_noise, float(phase_2_sigmas_video[0]), out=phase_2_source_buffer)
+                    if phase_2_editable_mask is not None and float(masking_strength) > 0.0:
                         phase_2_latent_canvas[:, :, :phase_2_source_latents.shape[2]].lerp_(phase_2_source_buffer, 1.0 - phase_2_editable_mask)
                 else:
                     phase_2_source_noise = phase_2_source_buffer = None
@@ -1094,9 +1341,14 @@ class MiniMaxH3Pipeline:
                 payload["target_video_condition_frames"] = 0
                 phase_extra = "Phase 2/2 Tiled"
                 model_steps = phase_2_sigmas_video.numel() - 1
+                phase_2_pdd_video_plans = pdd_sampling_plans_for_sigmas(phase_2_sigmas_video, shift, self.transformer.pdd_num_steps) if pdd else None
+                phase_2_pdd_audio_plan = pdd_sampling_plans(3.0, self.transformer.pdd_num_steps, self.transformer.pdd_block_size)[-1:] if pdd else None
                 progress_steps = model_steps * tile_count
                 denoising_start_step = 0 if starting_sigma is not None else int(round(model_steps * (1.0 - float(denoising_strength)), 4))
                 mask_end_step = min(model_steps, denoising_start_step + math.ceil(model_steps * float(masking_strength))) if phase_2_editable_mask is not None else 0
+                grouped_masking = grouped_masked_denoising and phase_2_editable_mask is not None and not preserve_input_mask_values and mask_end_step > denoising_start_step
+                if not grouped_masking:
+                    _set_grouped_video_rows(payload, None, phase_2_latent_canvas.shape[-3:], self.device)
                 if set_progress_status is not None:
                     set_progress_status(phase_extra)
                 if callback is not None:
@@ -1106,7 +1358,16 @@ class MiniMaxH3Pipeline:
                     self._check_abort()
                     payload["attention_sparsity"] = tau_start + (SOL_ATTN_TAU_END - tau_start) * step / max(1, model_steps - 1)
                     offload.set_step_no_for_lora(self.transformer, step)
+                    if pdd:
+                        self.transformer.final_layer.video_out.set_plan(phase_2_pdd_video_plans[step:step + 1])
+                        self.transformer.final_layer.audio_out.set_plan(phase_2_pdd_audio_plan)
                     sigma_video, sigma_video_next = phase_2_sigmas_video[step], phase_2_sigmas_video[step + 1]
+                    step_editable_mask = _masking_step_mask(phase_2_editable_mask, step, denoising_start_step, mask_end_step)
+                    grouped_mask_active = grouped_masking and step_editable_mask is not None
+                    if grouped_mask_active:
+                        _reinject_video_source(phase_2_latent_canvas[:, :, :phase_2_source_latents.shape[2]], phase_2_source_latents,
+                                               phase_2_source_noise, step_editable_mask, sigma_video, phase_2_source_buffer,
+                                               1.0 - VISUAL_COND_TIMESTEP)
                     phase_2_accumulator = torch.zeros_like(phase_2_latent_canvas)
                     for tile_no, (latent_top, latent_left, latent_height, latent_width, weights, tile_condition_rows, spatial_context) in enumerate(phase_2_tiles, 1):
                         self._check_abort()
@@ -1117,25 +1378,30 @@ class MiniMaxH3Pipeline:
                         for key in ("layout_signature", "layout", "rope"):
                             payload.pop(key, None)
                         tile_video = _crop_spatial_tile(phase_2_latent_canvas, latent_top, latent_left, latent_height, latent_width).to(self.device)
+                        if grouped_masking:
+                            tile_editable_mask = _crop_spatial_tile(phase_2_editable_mask, latent_top, latent_left, latent_height, latent_width).to(self.device)
+                            _set_grouped_video_rows(payload, tile_editable_mask, tile_video.shape[-3:], tile_video.device)
+                            payload["target_video_mask_active"] = grouped_mask_active
                         tile_velocity, audio_velocity = self.transformer(tile_video, audio, sigma_video.view(1), phase_2_sigmas_video.new_zeros(1), context, payload)
                         tile_denoised = tile_velocity.float().mul_(sigma_video).add_(tile_video)
                         tile_prediction = tile_denoised.detach().to(device="cpu", non_blocking=False)
                         tile_prediction.mul_(weights)
                         phase_2_accumulator[..., latent_top:latent_top + latent_height, latent_left:latent_left + latent_width].add_(tile_prediction)
-                        tile_video = tile_velocity = tile_denoised = tile_prediction = audio_velocity = condition_rows = None
+                        tile_video = tile_velocity = tile_denoised = tile_prediction = tile_editable_mask = audio_velocity = condition_rows = None
                         self._check_abort()
                         if callback is not None and tile_no < tile_count:
                             callback(progress_step - 1, None, False, denoising_extra=phase_extra, pass_no=2)
                     phase_2_accumulator.div_(phase_2_weight_sum)
-                    if phase_2_source_latents is not None and phase_2_editable_mask is not None:
-                        _blend_video_source(phase_2_accumulator, phase_2_source_latents, phase_2_editable_mask)
+                    if phase_2_source_latents is not None and step_editable_mask is not None:
+                        _blend_video_source(phase_2_accumulator, phase_2_source_latents, step_editable_mask)
                     video_ratio = float(sigma_video_next / sigma_video)
                     phase_2_latent_canvas.mul_(video_ratio).add_(phase_2_accumulator, alpha=1.0 - video_ratio)
                     if phase_2_source_latents is not None and (step < denoising_start_step or step < mask_end_step):
                         phase_2_source_mask = None if step < denoising_start_step else phase_2_editable_mask
+                        keep_grouped_rows_fixed = grouped_masking and denoising_start_step <= step and step + 1 < mask_end_step
                         _reinject_video_source(phase_2_latent_canvas[:, :, :phase_2_source_latents.shape[2]], phase_2_source_latents,
                                                phase_2_source_noise, phase_2_source_mask, float(sigma_video_next), phase_2_source_buffer,
-                                               1.0 - VISUAL_COND_TIMESTEP if preserve_input_mask_values else None)
+                                               1.0 - VISUAL_COND_TIMESTEP if preserve_input_mask_values or keep_grouped_rows_fixed else None)
                     phase_2_accumulator = None
                     if callback is not None:
                         callback(progress_step - 1, phase_2_latent_canvas[0].detach(), False, denoising_extra=phase_extra, pass_no=2)
@@ -1164,12 +1430,15 @@ class MiniMaxH3Pipeline:
                 if video_to_video:
                     self._use_shared_components()
                     source_video = _resize_video(_as_video(input_frames)[:, history_count:history_count + aligned_target_frames], target_height, target_width)
-                    source_latents = self.vae.encode(source_video.unsqueeze(0).to(device=self.device, dtype=self.vae._model_dtype)).cpu()[:, :, :latent_t].to(video)
+                    with control_video_encoding(control_video):
+                        source_latents = _encode_video_source(self.vae, source_video, self.device, outpainting_dims).cpu()[:, :, :latent_t].to(video)
                     source_noise = phase_2_noise[:, :, :source_latents.shape[2]]
                     source_buffer = torch.empty_like(source_latents)
                     if input_masks is not None:
                         source_mask = input_masks[:, history_count:history_count + source_video.shape[1]]
                         editable_mask = _resize_video_mask(source_mask, source_latents.shape[-3:], self.vae.config.clip_length, self.vae.temporal_compression_ratio, binarize=not preserve_input_mask_values).to(video)
+                        if not preserve_input_mask_values:
+                            editable_mask = _snap_video_mask_to_patch_cells(editable_mask, self.transformer.patch_size)
                     self._use_transformer()
                 else:
                     source_latents = source_noise = source_buffer = editable_mask = None
@@ -1180,12 +1449,50 @@ class MiniMaxH3Pipeline:
                               freeze_audio=True, stage_solver=H3_PHASE_2_SAMPLE_SOLVER, use_cache=False)
             phase_2_presentation = phase_2_visual_latents = phase_2_reference_presentation = phase_2_reference_latents = phase_2_refs = None
 
+        audio_refinement = "none" if self.audio_only or image_outputs else (custom_settings or {}).get(H3_AUDIO_REFINEMENT_SETTING, "none")
+        if pdd or soundtrack or not self.reference_mode and any(flag in (audio_prompt_type or "") for flag in "AK"):
+            audio_refinement = "none"
+        if audio_refinement != "none":
+            refinement_steps = H3_AUDIO_REFINEMENT_STEPS
+            full_steps = round(refinement_steps / H3_AUDIO_REFINEMENT_DENOISE)
+            refinement_base_sigmas = torch.linspace(1.0, 0.0, full_steps + 1, dtype=torch.float32, device=self.device)[-refinement_steps - 1:]
+            refinement_sigmas_video = float(shift) * refinement_base_sigmas / (1.0 + (float(shift) - 1.0) * refinement_base_sigmas)
+            refinement_sigmas_audio = 3.0 * refinement_base_sigmas / (1.0 + 2.0 * refinement_base_sigmas)
+            audio_noise = torch.randn(audio.shape, generator=torch.Generator(device="cpu").manual_seed(int(seed)), dtype=torch.float32, device="cpu").to(audio)
+            audio.lerp_(audio_noise, refinement_sigmas_audio[0])
+            audio_noise = None
+            if set_progress_status is not None:
+                set_progress_status(f"Audio Refinement Extra Phase ({refinement_steps} steps, denoising {H3_AUDIO_REFINEMENT_DENOISE:g})")
+            self._use_shared_components()
+            context, text_tags = self._encode_prompt(input_prompt, [])
+            self._check_abort()
+            self._use_transformer()
+            context = self.transformer.preprocess_text_embeds(context)
+            target_video_condition_frames = video.shape[2]
+            target_audio_condition_latents = 0
+            source_latents = source_noise = source_buffer = editable_mask = None
+            payload = {"keyframes": None, "audio_keyframes": None, "refs": None, "cond_video_rows": None,
+                       "cond_audio_rows": None, "frame_count": aligned_target_frames, "text_token_tags": text_tags,
+                       "fps": fps, "target_audio_condition_latents": 0,
+                       "target_video_condition_frames": target_video_condition_frames,
+                       "attention_sparsity": float(attention_sparsity)}
+            active_loras = list(getattr(self.transformer, "_loras_active_adapters", ()))
+            lora_scaling = dict(getattr(self.transformer, "_loras_scaling", {}) or {})
+            lora_step = getattr(self.transformer, "_lora_step_no", 0)
+            try:
+                offload.activate_loras(self.transformer, [])
+                run_denoising(refinement_sigmas_video, refinement_sigmas_audio, "Audio Refinement Extra Phase",
+                              "Audio Refinement Extra Phase", 3 if two_phase else 2, stage_solver="euler", use_cache=False)
+            finally:
+                offload.activate_loras(self.transformer, active_loras, [lora_scaling[name] for name in active_loras])
+                offload.set_step_no_for_lora(self.transformer, lora_step)
+
         if set_progress_status is not None:
-            set_progress_status("Decoding H3 stereo audio" if decoded_video is not None or frozen_target_video is not None else "VAE Decoding of Video and Audio")
+            set_progress_status("VAE Decoding of Image" if image_outputs else "Decoding H3 Stereo Audio" if self.audio_only or decoded_video is not None or frozen_target_video is not None else "VAE Decoding of Video and Audio")
         self._check_abort()
         self._use_shared_components()
         context = payload = presentation = visual_latents = audio_latents = refs = keyframes = audio_keyframes = source_latents = source_noise = source_buffer = editable_mask = None
-        if decoded_video is None:
+        if not self.audio_only and decoded_video is None:
             if frozen_target_video is None:
                 video = video.to(self.vae._model_dtype)
                 decoded_video = self.vae.decode(video).clamp_(-1.0, 1.0)[0, :, :target_frames]
@@ -1193,6 +1500,12 @@ class MiniMaxH3Pipeline:
             else:
                 decoded_video = frozen_target_video[:, :target_frames].cpu()
         video = None
+        if image_outputs:
+            audio = None
+            self._check_abort()
+            return {"x": decoded_video}
+        if set_progress_status is not None:
+            set_progress_status("Decoding H3 Stereo Audio")
         decoded_audio = self.audio_vae.decode(audio)[0]
         audio = None
         target_samples = round(target_frames / fps * AUDIO_SAMPLE_RATE)
@@ -1216,6 +1529,9 @@ class MiniMaxH3Pipeline:
 
         total_samples = round(frame_num / fps * AUDIO_SAMPLE_RATE)
         decoded_audio = decoded_audio[:, :total_samples].transpose(0, 1).float().cpu().numpy()
+        if self.audio_only:
+            return {"x": torch.from_numpy(decoded_audio.T.copy()), "audio_sampling_rate": AUDIO_SAMPLE_RATE,
+                    "overridden_inputs": {"resolution": "32x32", "video_length": frame_num, "duration_seconds": round(frame_num / fps, 3)}}
         return {"x": decoded_video, "audio": decoded_audio, "audio_sampling_rate": AUDIO_SAMPLE_RATE}
 
     def refine_video(self, video, *, prompt, strengths, denoising_strength=0.45, sampling_steps=4, shift=12.0,
