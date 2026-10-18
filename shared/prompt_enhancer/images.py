@@ -1,9 +1,10 @@
+# Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 """Window inputs and command preservation for prompt enhancement."""
 
 from dataclasses import dataclass
 
 from shared.remote_llm import is_remote_engine, resolve_role_engine
-from shared.utils.frame_scheduler import SLASH_BLOCK_RE, build_default_window_plan, build_frame_scheduler, floor_frame_count
+from shared.utils.frame_scheduler import SLASH_BLOCK_RE, build_default_window_plan, build_frame_scheduler, fit_video_length, floor_frame_count
 
 
 MULTI_IMAGE_PROMPT_ENHANCEMENT = True
@@ -95,7 +96,7 @@ def resolve_injected_positions(positions, image_count, *, windows, source_frames
     return result[:image_count]
 
 
-def window_contexts(windows, image_start, image_end, image_refs, *, fps, window_size, positions="", source_frames=0, reset_alignment=False, extract_from_window_start=False, discard_frames=0, reuse_frames=0, main_reference=False, control_image=None, continuation_image=None):
+def window_contexts(windows, image_start, image_end, image_refs, *, fps, window_size, positions="", source_frames=0, reset_alignment=False, extract_from_window_start=False, discard_frames=0, reuse_frames=0, main_reference=False, control_image=None, continuation_image=None, picture_labels=False):
     references, ends = image_list(image_refs), image_list(image_end)
     if image_start is not None and windows[0].get("new_shot", False):
         source_frames = 0
@@ -119,6 +120,29 @@ def window_contexts(windows, image_start, image_end, image_refs, *, fps, window_
             end = ends[end_index]
             end_index += 1
         images, labels = ([control_image], ["Control Image"]) if control_image is not None else ([], [])
+        if picture_labels:
+            # Label every image with the <Picture N> the model receives, in its order: start / continuation frame, end image,
+            # injected frames by time, reference images. Frames inside the overlap belong to the continuation and are dropped.
+            time_origin, middle = start_frame + max(overlap - 1, 0), []
+            injected = sorted(((position, image) for ref_no, (image, position) in enumerate(zip(references, positions), 1)
+                               if last_injection[position] == ref_no - 1 and guide_start <= position <= end_frame), key=lambda item: item[0])
+            for position, image in injected:
+                if position == start_frame:  # a start image already owns frame 0
+                    start = image if start is None else start
+                elif position in (kept_end, end_frame) and end is None:
+                    end = image
+                else:
+                    middle.append((image, f"injected frame at {(position - time_origin) / fps:g}s"))
+            entries = ([(start, "start image")] if start is not None else []) + ([(end, "end image")] if end is not None else []) + middle
+            entries += [(image, reference_name(ref_no, main_reference)) for ref_no, image in enumerate(references[len(positions):], len(positions) + 1)]
+            # without a visible start image, <Picture 1> is still the frame continued from the previous window (or source video)
+            first = 2 if start is None and not window.get("new_shot", False) and (index > 0 or source_overlap > 0) else 1
+            images += [image for image, _ in entries]
+            labels += [f"<Picture {first + number}>: {label}" for number, (_, label) in enumerate(entries)]
+            contexts.append(ImageContext(images, labels, window["frame_num"] / fps))
+            previous_end = end
+            guide_start += window["frame_num"] - overlap - window["discard_last_frames"] - window["trim_last_frames"]
+            continue
         first_injected = start_frame if extract_from_window_start else guide_start
         for ref_no, (image, position) in enumerate(zip(references, positions), 1):
             if last_injection[position] != ref_no - 1 or not first_injected <= position <= end_frame:
@@ -153,16 +177,39 @@ def window_contexts(windows, image_start, image_end, image_refs, *, fps, window_
 
 def prepare_auto(prompts, image_start, image_end, image_refs, *, windows, fps, window_size, positions, source_frames, reset_alignment, model_def, discard_frames, reuse_frames, multi_prompt_output, video=True, video_prompt_type="", control_image=None, continuation_image=None):
     if model_def.get("sliding_window", False) and video and not multi_prompt_output:
-        contexts = window_contexts(windows, image_start, image_end, image_refs, fps=fps, window_size=window_size, positions=positions, source_frames=source_frames, reset_alignment=reset_alignment, extract_from_window_start=model_def.get("extract_guide_from_window_start", False), discard_frames=discard_frames, reuse_frames=reuse_frames, main_reference="K" in video_prompt_type, control_image=control_image, continuation_image=continuation_image)
+        contexts = window_contexts(windows, image_start, image_end, image_refs, fps=fps, window_size=window_size, positions=positions, source_frames=source_frames, reset_alignment=reset_alignment, extract_from_window_start=model_def.get("extract_guide_from_window_start", False), discard_frames=discard_frames, reuse_frames=reuse_frames, main_reference="K" in video_prompt_type, control_image=control_image, continuation_image=continuation_image, picture_labels=model_def.get("prompt_enhancer_picture_labels", False))
         # Repeated prompt text still needs the distinct anchors of each window.
         prompts = [prompts[index] if index < len(prompts) else strip_window_commands([prompts[-1]])[0][0] for index in range(len(windows))]
     else:
         first_window = [windows[0]]
-        contexts = window_contexts(first_window, image_start, image_end, image_refs, fps=fps, window_size=window_size, positions=positions, source_frames=source_frames, reset_alignment=reset_alignment, extract_from_window_start=model_def.get("extract_guide_from_window_start", False), discard_frames=discard_frames, reuse_frames=reuse_frames, main_reference="K" in video_prompt_type, control_image=control_image, continuation_image=continuation_image) * len(prompts)
+        contexts = window_contexts(first_window, image_start, image_end, image_refs, fps=fps, window_size=window_size, positions=positions, source_frames=source_frames, reset_alignment=reset_alignment, extract_from_window_start=model_def.get("extract_guide_from_window_start", False), discard_frames=discard_frames, reuse_frames=reuse_frames, main_reference="K" in video_prompt_type, control_image=control_image, continuation_image=continuation_image, picture_labels=model_def.get("prompt_enhancer_picture_labels", False)) * len(prompts)
     if not video:
         for context in contexts:
             context.duration_seconds = None
     return prompts, contexts
+
+
+def window_plan(prompts, inputs, model_def, *, fps, source_frames, has_start):
+    """Sliding-window plan of a video generation: its windows (frames, overlap, trims), each window's prompt, the window size, default overlap and discarded frames."""
+    minimum, step = model_def.get("frames_minimum", 5), model_def.get("frames_steps", 4)
+    latent_size, offset = model_def.get("latent_size", step), model_def.get("frames_offset", 1)
+    total_frames = fit_video_length(inputs["video_length"], minimum, latent_size, offset)
+    window_size = floor_frame_count(inputs["sliding_window_size"], minimum, latent_size, offset)
+    default_overlap = min(window_size - latent_size, inputs["sliding_window_overlap"])
+    defaults = model_def.get("sliding_window_defaults", {})
+    discard = inputs["sliding_window_discard_last_frames"]
+    geometry = dict(minimum=minimum, step=step, frame_offset=offset, overlap_offset=defaults.get("overlap_offset", 1), max_overlap=defaults.get("overlap_max"), preserve_exact_output_frames=model_def.get("image_end_frame_position", False), output_frame_policy=model_def.get("frame_scheduler_output_policy"))
+    scheduler, error = build_frame_scheduler(prompts, total_frames=total_frames, fps=fps, window_size=window_size, default_overlap=inputs["sliding_window_overlap"], supported_model_commands=model_def.get("prompt_slash_commands", []), allow_new_shot="T" in model_def.get("image_prompt_types_allowed", ""), first_window_overlap_frames=source_frames, initial_shared_frames=int(source_frames > 0), discard_last_frames=discard, **geometry)
+    if error is not None:
+        raise ValueError(error)
+    if scheduler["active"]:
+        windows = scheduler["windows"]
+        expanded = [prompts[index] if index < len(prompts) else window["prompt"] for index, window in enumerate(windows)]
+    else:
+        first_overlap = min(1 if has_start else max(1, default_overlap), source_frames)
+        windows = build_default_window_plan(total_frames=total_frames, window_size=window_size, default_overlap=default_overlap, discard_last_frames=discard, first_window_overlap=first_overlap, first_window_available_overlap=source_frames, initial_shared_frames=int(first_overlap > 0), **geometry)
+        expanded = [prompts[min(index, len(prompts) - 1)] for index in range(len(windows))]
+    return windows, expanded, window_size, default_overlap, discard
 
 
 def prepare_manual(prompts, inputs, model_def, *, fps, source_frames, open_image, multi_prompt_output, continuation_image=None):
@@ -190,35 +237,19 @@ def prepare_manual(prompts, inputs, model_def, *, fps, source_frames, open_image
     if window_mode and len(starts) > 1:
         raise ValueError("Only one Start Image is supported in Sliding Window prompt modes.")
     sliding = model_def.get("sliding_window", False) and inputs["image_mode"] == 0 and not model_def.get("audio_only", False)
-    minimum, step = model_def.get("frames_minimum", 5), model_def.get("frames_steps", 4)
-    latent_size, offset = model_def.get("latent_size", step), model_def.get("frames_offset", 1)
-    total_frames = floor_frame_count(inputs["video_length"], minimum, latent_size, offset)
-    window_size = floor_frame_count(inputs["sliding_window_size"], minimum, latent_size, offset) if sliding else total_frames
-    default_overlap = min(window_size - latent_size, inputs["sliding_window_overlap"]) if sliding else 0
-    defaults = model_def.get("sliding_window_defaults", {})
-    discard = inputs["sliding_window_discard_last_frames"] if sliding else 0
     start = starts[0] if starts else None
     if model_def.get("fake_start_image", False):
         start, source_frames = None, 0
-    geometry = dict(minimum=minimum, step=step, frame_offset=offset, overlap_offset=defaults.get("overlap_offset", 1), max_overlap=defaults.get("overlap_max"), preserve_exact_output_frames=model_def.get("image_end_frame_position", False), output_frame_policy=model_def.get("frame_scheduler_output_policy"))
-    scheduler = None
     if sliding:
-        scheduler, error = build_frame_scheduler(prompts, total_frames=total_frames, fps=fps, window_size=window_size, default_overlap=inputs["sliding_window_overlap"], supported_model_commands=model_def.get("prompt_slash_commands", []), allow_new_shot="T" in model_def.get("image_prompt_types_allowed", ""), first_window_overlap_frames=source_frames, initial_shared_frames=int(source_frames > 0), discard_last_frames=discard, **geometry)
-        if error is not None:
-            raise ValueError(error)
-    if scheduler is not None and scheduler["active"]:
-        windows = scheduler["windows"]
-        expanded = [prompts[index] if index < len(prompts) else window["prompt"] for index, window in enumerate(windows)]
-    elif sliding:
-        first_overlap = min(1 if start is not None else max(1, default_overlap), source_frames)
-        windows = build_default_window_plan(total_frames=total_frames, window_size=window_size, default_overlap=default_overlap, discard_last_frames=discard, first_window_overlap=first_overlap, first_window_available_overlap=source_frames, initial_shared_frames=int(first_overlap > 0), **geometry)
-        expanded = [prompts[min(index, len(prompts) - 1)] for index in range(len(windows))]
+        windows, expanded, window_size, default_overlap, discard = window_plan(prompts, inputs, model_def, fps=fps, source_frames=source_frames, has_start=start is not None)
     else:
-        windows = [dict(frame_num=total_frames, output_frames=total_frames, overlap_frames=0, discard_last_frames=0, trim_last_frames=0)]
+        window_size = fit_video_length(inputs["video_length"], model_def.get("frames_minimum", 5), model_def.get("latent_size", model_def.get("frames_steps", 4)), model_def.get("frames_offset", 1))
+        default_overlap = discard = 0
+        windows = [dict(frame_num=window_size, output_frames=window_size, overlap_frames=0, discard_last_frames=0, trim_last_frames=0)]
         expanded = prompts
     positions = inputs["frames_positions"] if "F" in inputs["video_prompt_type"] else ""
     control_image = control_image_input(inputs)
-    common = dict(fps=fps, window_size=window_size, positions=positions, source_frames=source_frames, reset_alignment="T" in inputs["video_prompt_type"], extract_from_window_start=model_def.get("extract_guide_from_window_start", False), discard_frames=discard, reuse_frames=default_overlap, main_reference="K" in inputs["video_prompt_type"], control_image=open_image(control_image) if control_image is not None else None, continuation_image=continuation_image)
+    common = dict(fps=fps, window_size=window_size, positions=positions, source_frames=source_frames, reset_alignment="T" in inputs["video_prompt_type"], extract_from_window_start=model_def.get("extract_guide_from_window_start", False), discard_frames=discard, reuse_frames=default_overlap, main_reference="K" in inputs["video_prompt_type"], control_image=open_image(control_image) if control_image is not None else None, continuation_image=continuation_image, picture_labels=model_def.get("prompt_enhancer_picture_labels", False))
     if sliding:
         contexts = window_contexts(windows, start, ends, references, **common)
         if multi_prompt_output or not window_mode:
