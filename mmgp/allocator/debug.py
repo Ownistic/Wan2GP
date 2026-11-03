@@ -21,6 +21,12 @@ Without debug mode the tags cost nothing (a plain attribute, an empty context).
 The origin is asked from inside the allocation, which takes the GIL: a thread holding the GIL while waiting for a lock that the
 allocating thread holds would deadlock (PyTorch's own memory history has the same constraint).
 
+Chunk log, for memory that two owners share (a different question: not what fills the VRAM, but who wrote over what). MMGP_VRAM_CHUNK_LOG=<file> starts it
+with the process; or start_chunk_log(path). It keeps the history of every chunk (up to 6 M events, about 430 MB of RAM), and writes to the file, with the Python
+stack, when a chunk gets two owners, with the chunk's history and the pools (the first REPORTED_VIOLATIONS times). MMGP_VRAM_WATCH_SIZES=4325376,... adds a line with
+thread, stream and stack for allocations of exactly these sizes (4325376 bytes: a cuBLAS workspace). chunk_report(tensor) writes what the allocator knows of a tensor's
+chunk, at the moment damage is seen; pools_report(label) lists the pools and their live blocks. Off, each event costs one relaxed load.
+
 Command line: python -m mmgp.allocator.debug summary report.json | diff before.json after.json"""
 import contextlib
 import ctypes
@@ -30,8 +36,10 @@ import re
 import sys
 import threading
 import time
+import traceback
 
 import torch
+from tqdm import tqdm
 
 from . import events as _events
 
@@ -195,6 +203,51 @@ def _watch_mmgp(rec):  # a phase per model that mmgp's offload loads to the GPU,
         rec.patched.append((offload.offload, attribute, original))
 
 
+_CHUNK_CALLBACK = ctypes.CFUNCTYPE(None, ctypes.c_char_p, ctypes.c_uint64, ctypes.c_uint64)
+REPORTED_VIOLATIONS = 3
+_chunk_log = None
+_chunk_violations = 0
+
+
+def start_chunk_log(path, watch_sizes=()):
+    """See the module's description. The callback runs from inside the allocation, without the allocator's lock."""
+    global _chunk_log
+    lib = _library()
+    lib.vmm_chunk_log_report.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.c_char_p)
+    lib.vmm_chunk_log_pools.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_char_p)
+
+    @_CHUNK_CALLBACK
+    def event(reason, pointer, size):
+        global _chunk_violations
+        reason = reason.decode()
+        stack = " < ".join(f"{os.path.basename(frame.filename)}:{frame.lineno} {frame.name}" for frame in reversed(traceback.extract_stack(limit=16)[:-1]))
+        with open(path, "a", encoding="utf-8") as out:
+            out.write(f"{reason}: allocation at {pointer:#x}, size {size}, thread {threading.current_thread().name}, stream {torch.cuda.current_stream().cuda_stream:#x}, from {stack}\n")
+        if reason.startswith("watched"):
+            return
+        _chunk_violations += 1
+        if _chunk_violations <= REPORTED_VIOLATIONS:
+            tqdm.write(f"[MMGP] VRAM chunk log: {reason}, written to {path}")
+            lib.vmm_chunk_log_report(None, _device(), os.fsencode(path))
+            lib.vmm_chunk_log_pools(_device(), os.fsencode(path), f"at violation {_chunk_violations}".encode())
+
+    watched = (ctypes.c_size_t * len(watch_sizes))(*watch_sizes)
+    _chunk_log = event, path
+    lib.vmm_chunk_log_start.argtypes = (_CHUNK_CALLBACK, ctypes.POINTER(ctypes.c_size_t), ctypes.c_int)
+    lib.vmm_chunk_log_start(event, watched, len(watch_sizes))
+
+
+def chunk_report(target, path=None):
+    """What the allocator knows of the chunk behind a tensor or an address: its owners and mappings now, its history, every violation and the end of the log."""
+    pointer = target if isinstance(target, int) else target.untyped_storage().data_ptr()
+    _library().vmm_chunk_log_report(ctypes.c_void_p(pointer), _device(), os.fsencode(path or _chunk_log[1]))
+
+
+def pools_report(label, path=None):
+    """The allocator's pools now: their chunks, and the sizes of their live blocks."""
+    _library().vmm_chunk_log_pools(_device(), os.fsencode(path or _chunk_log[1]), label.encode())
+
+
 def start(min_mb=16, stacks=True, max_stacks_per_s=0, watch_mmgp=True):
     """Starts recording the allocations of min_mb or more (a new recording if one is in progress)."""
     global _rec
@@ -270,11 +323,14 @@ def name_models(models):
 
 
 def reset():
-    """New peaks and totals (between two generations); the allocations alive stay recorded."""
+    """New peaks and totals (between two generations); the allocations alive stay recorded. The allocator's peaks restart too: the header of
+    the next report covers the same period as its phases."""
     rec = _rec
     if rec is None:
         return
-    _library().vmm_debug_reset()
+    lib = _library()
+    lib.vmm_debug_reset()
+    lib.vmm_reset_peaks(_device())
     rec.phase = None
     mark("start")
 
@@ -331,10 +387,9 @@ _WEIGHT_LOADERS = {"to_gpu", "_take_slot", "_move_block", "copy_block", "cpu_to_
 def _where(rec, stack_id):  # the innermost frame of the application's own code, or mmgp's when it loads model weights
     if stack_id < 0:
         return ""
-    code, line = rec.stack_frames[stack_id][0]
-    if code.co_name in _WEIGHT_LOADERS and code.co_filename.endswith(os.path.join("mmgp", "offload.py")):
-        return _frame_text(code, line) + " (model weights loaded by mmgp)"
-    for code, line in rec.stack_frames[stack_id]:
+    for code, line in rec.stack_frames[stack_id]:  # library frames may come first (e.g. PyTorch's default device mode)
+        if code.co_name in _WEIGHT_LOADERS and code.co_filename.endswith(os.path.join("mmgp", "offload.py")):
+            return _frame_text(code, line) + " (model weights loaded by mmgp)"
         if not any(part in code.co_filename for part in _INTERNAL):
             return _frame_text(code, line)
     return _frame_text(*rec.stack_frames[stack_id][0])
@@ -475,6 +530,22 @@ def _phase_summary(phase, title):
             f"spilled {phase['spilled_gb']:.2f} GiB.{heaps}\n\n{_table(phase['groups'], 25)}\n\n")
 
 
+def _coverage_warnings(result):
+    """What the phases below do not show: a peak of the period above all of theirs (reached without a phase snapshot), and memory in
+    allocations below the recording threshold (counted, not itemized)."""
+    warnings, allocator = [], result.get("allocator") or {}
+    top = max((phase["allocated_gb"] for phase in result["phases"]), default=0.0)
+    if allocator and allocator["peak_allocated"] > top + 0.02:
+        warnings.append(f"**The peak in use of this period ({allocator['peak_allocated']:.2f} GiB) is above every phase peak below ({top:.2f} GiB)**: "
+                        "it was reached outside them (before the recording or between two reports), its tensors are not listed.\n\n")
+    smaller = [phase for phase in result["phases"] if phase["smaller_gb"] >= max(0.25, 0.2 * phase["allocated_gb"])]
+    if smaller:
+        warnings.append("**Allocations below the recording threshold weigh "
+                        + ", ".join(f"{phase['smaller_gb']:.2f} GiB at the peak of {phase['name']}" for phase in smaller)
+                        + f"**: not itemized at {result['threshold_mb']} MB, a lower threshold (e.g. 1 MB) lists them.\n\n")
+    return warnings
+
+
 def summary(result):
     """Markdown summary of a report."""
     text = [f"# VRAM debug report, {result['created']}: allocations of {result['threshold_mb']} MB and more\n\n"]
@@ -490,6 +561,7 @@ def summary(result):
                     + (f"**models still alive: {', '.join(release['alive'])}**; " if release["alive"] else "")
                     + (f"**{release['vram_still_held_gb']:.2f} GiB of recorded VRAM still held by their modules**:\n\n{_table(release['groups'], 15)}\n\n" if release["groups"]
                        else "no recorded VRAM left by their modules.\n\n"))
+    text.extend(_coverage_warnings(result))
     for phase in result["phases"]:
         text.append(_phase_summary(phase, f"Peak of phase {phase['name']} ({phase['time_s']:.1f} s)"))
     for phase in result.get("reserved_peaks", []):
@@ -519,7 +591,18 @@ def diff(before, after):
             lines.append(f"## {phase['name']}: only in the second report, {phase['allocated_gb']:.2f} GiB\n")
             continue
         lines.append(f"## {phase['name']}: peak in use {old['allocated_gb']:.2f} -> {phase['allocated_gb']:.2f} GiB "
-                     f"({phase['allocated_gb'] - old['allocated_gb']:+.2f}), reserved {old['reserved_gb']:.2f} -> {phase['reserved_gb']:.2f}\n")
+                     f"({phase['allocated_gb'] - old['allocated_gb']:+.2f}), reserved {old['reserved_gb']:.2f} -> {phase['reserved_gb']:.2f}; "
+                     f"below the threshold {old['smaller_gb']:.2f} -> {phase['smaller_gb']:.2f} GiB\n")
+        # net by model first: the same weights allocated at another site or under another module path (whole model / blocks) cancel out
+        by_model = {}
+        for index, report_phase in enumerate((old, phase)):
+            for group in report_phase["groups"]:
+                by_model.setdefault((group["module"] or "-").split(".")[0], [0.0, 0.0])[index] += group["mb"]
+        net = sorted(((model, mb) for model, mb in by_model.items() if abs(mb[1] - mb[0]) >= 1), key=lambda item: -abs(item[1][1] - item[1][0]))
+        if net:
+            lines.append("| net change MB | model (- : no module recorded) |\n|---:|---|")
+            lines.extend(f"| {new_mb - old_mb:+.0f} | {module} |" for module, (old_mb, new_mb) in net[:12])
+            lines.append("")
         key = lambda group: (group["module"], re.sub(r":\d+ in ", " in ", group["where"]), group["tag"], group["tensor_tag"])  # line numbers move with edits
         sizes = {}
         for index, report_phase in enumerate((old, phase)):
